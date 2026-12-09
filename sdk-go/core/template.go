@@ -62,6 +62,9 @@ type TemplateListResult struct {
 	TotalPages int            `json:"totalPages,omitempty"`
 }
 type BuildOptions struct {
+	// DiskSizeMB is optional free disk space in MiB (minimum 1024).
+	// The server enforces increments of 1024 MiB. Nil uses its default.
+	DiskSizeMB      *int
 	Alias           string
 	Tags            []string
 	Timeout         time.Duration
@@ -917,7 +920,17 @@ type BuildStatus struct {
 	Reason     *BuildReason        `json:"reason,omitempty"`
 }
 
+func validateTemplateDiskSize(size *int) error {
+	if size != nil && (*size < 1024 || int64(*size) > maxSafeResourceInteger) {
+		return &InvalidArgumentError{Argument: "diskSizeMB", Reason: "must be a safe integer of at least 1024 MiB"}
+	}
+	return nil
+}
+
 func (t *TemplateClient) requestBuild(ctx context.Context, name string, opts BuildOptions) (*BuildInfo, error) {
+	if err := validateTemplateDiskSize(opts.DiskSizeMB); err != nil {
+		return nil, err
+	}
 	cpu, mem := opts.CPUCount, opts.MemoryMB
 	if cpu == 0 {
 		cpu = 2
@@ -926,6 +939,9 @@ func (t *TemplateClient) requestBuild(ctx context.Context, name string, opts Bui
 		mem = 1024
 	}
 	body := map[string]any{"name": name, "cpuCount": cpu, "memoryMB": mem}
+	if opts.DiskSizeMB != nil {
+		body["diskSizeMB"] = *opts.DiskSizeMB
+	}
 	if len(opts.Tags) > 0 {
 		body["tags"] = opts.Tags
 	}
@@ -1435,14 +1451,35 @@ func (t *TemplateClient) Get(ctx context.Context, id string) (*TemplateInfo, err
 		return nil, &InvalidArgumentError{Argument: "templateID", Reason: "cannot be empty"}
 	}
 	var out TemplateInfo
-	err := t.client.resource(ctx, http.MethodGet, "/templates/"+url.PathEscape(id), nil, &out)
+	var raw json.RawMessage
+	err := t.client.resource(ctx, http.MethodGet, "/templates/"+url.PathEscape(id), nil, &raw)
 	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(raw, &fields); err != nil {
 		return nil, err
 	}
 	// JS/Python derive the effective build from builds[0], unconditionally
 	// overriding any top-level buildID/buildStatus (template/index.ts:137-142):
 	// no builds entry leaves both empty.
 	if len(out.Builds) > 0 {
+		build := out.Builds[0]
+		if v := fields["cpuCount"]; len(v) == 0 || string(v) == "null" {
+			out.CPUCount = build.CPUCount
+		}
+		if v := fields["memoryMB"]; len(v) == 0 || string(v) == "null" {
+			out.MemoryMB = build.MemoryMB
+		}
+		if v := fields["diskSizeMB"]; len(v) == 0 || string(v) == "null" {
+			out.DiskSizeMB = build.DiskSizeMB
+		}
+		if v := fields["envdVersion"]; len(v) == 0 || string(v) == "null" {
+			out.EnvdVersion = build.EnvdVersion
+		}
 		out.BuildID = out.Builds[0].BuildID
 		out.BuildStatus = out.Builds[0].Status
 	} else {
@@ -1465,6 +1502,9 @@ func (t *TemplateClient) BuildInBackground(ctx context.Context, name string, opt
 }
 
 func (t *TemplateClient) build(ctx context.Context, name string, opts BuildOptions, wait bool) (*BuildInfo, error) {
+	if err := validateTemplateDiskSize(opts.DiskSizeMB); err != nil {
+		return nil, err
+	}
 	if err := t.requireModern("Template.Build"); err != nil {
 		return nil, err
 	}

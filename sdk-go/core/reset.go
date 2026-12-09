@@ -6,14 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"time"
 )
 
-// ResetResult reports whether a reset succeeded and any updated traffic token.
+// ResetResult reports success and credentials supplied by the response.
 type ResetResult struct {
 	Success bool
-	// Nil means the response did not supply a token. A non-nil empty string
-	// explicitly clears a previously held token.
+	// Nil or empty envd tokens leave the handle's existing credential unchanged.
+	EnvdAccessToken *string
+	// Nil preserves the traffic token; a non-nil empty string clears it.
 	TrafficAccessToken *string
 }
 
@@ -48,11 +48,13 @@ func (c *Client) ResetSandboxWithResult(ctx context.Context, id string, payload 
 	result := &ResetResult{Success: true}
 	var response struct {
 		TrafficAccessToken *string `json:"trafficAccessToken"`
+		EnvdAccessToken    *string `json:"envdAccessToken"`
 	}
 	// Match Python: legacy responses can be empty or contain no usable JSON
 	// token. The HTTP success still stands; keep any previously held token.
 	if json.Unmarshal(raw, &response) == nil {
 		result.TrafficAccessToken = response.TrafficAccessToken
+		result.EnvdAccessToken = response.EnvdAccessToken
 	}
 	return result, nil
 }
@@ -62,7 +64,7 @@ func (s *SandboxNamespace) ResetWithResult(ctx context.Context, id string, opts 
 	return s.client.ResetSandboxWithResult(ctx, id, resetPayload(opts))
 }
 
-// Reset resets this sandbox and updates its traffic access token when supplied.
+// Reset resets this sandbox and adopts access tokens when supplied.
 // A conflicting reset returns false; errors and responses without a token leave
 // the current token unchanged. Envd credentials are separate from traffic tokens.
 func (s *Sandbox) Reset(ctx context.Context, opts ResetOptions) (bool, error) {
@@ -74,6 +76,9 @@ func (s *Sandbox) Reset(ctx context.Context, opts ResetOptions) (bool, error) {
 	result, err := s.client.ResetSandboxWithResult(ctx, s.sandboxID, resetPayload(opts))
 	if err != nil {
 		return false, err
+	}
+	if result.Success && result.EnvdAccessToken != nil {
+		s.adoptEnvdAccessToken(*result.EnvdAccessToken)
 	}
 	if result.Success && result.TrafficAccessToken != nil {
 		s.trafficTokenMu.Lock()
@@ -89,7 +94,7 @@ func resetPayload(opts ResetOptions) map[string]interface{} {
 		body["resume"] = *opts.Resume
 	}
 	if opts.Timeout > 0 {
-		body["timeout"] = int64(opts.Timeout / time.Second)
+		body["timeout"] = timeoutToSeconds(opts.Timeout.Milliseconds())
 	}
 	if opts.Secure != nil {
 		body["secure"] = *opts.Secure

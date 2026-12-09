@@ -470,7 +470,7 @@ func (f *Filesystem) resolveUser(envdVersion string, user Username) string {
 // header always reflects the requested user.
 func (f *Filesystem) headersFor(user Username) map[string]string {
 	headers := map[string]string{}
-	for k, v := range f.sandbox.baseHeaders {
+	for k, v := range f.sandbox.Headers() {
 		headers[k] = v
 	}
 	for k, v := range authenticationHeader(f.sandbox.envdVersion, user.Name) {

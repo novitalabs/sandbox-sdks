@@ -77,7 +77,7 @@ func newCommands(sandbox *Sandbox) *Commands {
 // headersFor returns the auth headers for a command request.
 func (c *Commands) headersFor(user string) map[string]string {
 	headers := map[string]string{}
-	for k, v := range c.sandbox.baseHeaders {
+	for k, v := range c.sandbox.Headers() {
 		headers[k] = v
 	}
 	for k, v := range authenticationHeader(c.sandbox.envdVersion, user) {
@@ -289,7 +289,7 @@ func (h *CommandHandle) PID() int {
 // start opens the process.start stream and consumes events in the background.
 func (h *CommandHandle) start(ctx context.Context, user string, request map[string]interface{}) error {
 	headers := map[string]string{}
-	for k, v := range h.sandbox.baseHeaders {
+	for k, v := range h.sandbox.Headers() {
 		headers[k] = v
 	}
 	for k, v := range authenticationHeader(h.sandbox.envdVersion, user) {
@@ -321,7 +321,7 @@ func (h *CommandHandle) start(ctx context.Context, user string, request map[stri
 // connect opens the process.connect stream for an existing process.
 func (h *CommandHandle) connect(ctx context.Context, user string, request map[string]interface{}) error {
 	headers := map[string]string{}
-	for k, v := range h.sandbox.baseHeaders {
+	for k, v := range h.sandbox.Headers() {
 		headers[k] = v
 	}
 	for k, v := range authenticationHeader(h.sandbox.envdVersion, user) {

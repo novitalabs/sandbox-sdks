@@ -26,9 +26,10 @@ const connectProtocolVersionHeader = "Connect-Protocol-Version"
 // than the binary protobuf wire format), so the Go SDK does the same and can
 // therefore rely on encoding/json instead of generated protobuf code.
 type rpcClient struct {
-	baseURL string
-	http    *http.Client
-	headers map[string]string
+	baseURL     string
+	http        *http.Client
+	headers     map[string]string
+	accessToken func() string
 }
 
 // newRPCClient builds an rpcClient rooted at the envd URL of a sandbox.
@@ -51,9 +52,10 @@ type serviceCaller struct {
 func newServiceCaller(sandbox *Sandbox, service string, headers map[string]string) *serviceCaller {
 	return &serviceCaller{
 		client: &rpcClient{
-			baseURL: sandbox.rpc.baseURL,
-			http:    sandbox.rpc.http,
-			headers: headers,
+			baseURL:     sandbox.rpc.baseURL,
+			http:        sandbox.rpc.http,
+			headers:     headers,
+			accessToken: sandbox.AccessToken,
 		},
 		service: service,
 	}
@@ -183,6 +185,11 @@ func (c *rpcClient) callService(ctx context.Context, service, method string, req
 func (c *rpcClient) applyHeaders(req *http.Request) {
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
+	}
+	if c.accessToken != nil {
+		if token := c.accessToken(); token != "" {
+			req.Header.Set("X-Access-Token", token)
+		}
 	}
 	req.Header.Set(connectProtocolVersionHeader, "1")
 }
@@ -327,9 +334,10 @@ func (c *rpcClient) streamService(
 // restClient performs JSON REST calls against envd (used for file upload and
 // download, which envd exposes as plain HTTP endpoints).
 type restClient struct {
-	baseURL string
-	http    *http.Client
-	headers map[string]string
+	baseURL     string
+	http        *http.Client
+	headers     map[string]string
+	accessToken func() string
 }
 
 // newRESTClient builds a restClient rooted at the envd URL of a sandbox.
@@ -354,6 +362,11 @@ func (c *restClient) do(ctx context.Context, method, path string, query url.Valu
 	}
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
+	}
+	if c.accessToken != nil {
+		if token := c.accessToken(); token != "" {
+			req.Header.Set("X-Access-Token", token)
+		}
 	}
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)

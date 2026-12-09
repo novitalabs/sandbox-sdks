@@ -58,12 +58,16 @@ func (c *Client) Connection() *ConnectionConfig {
 
 // do performs a control-plane request with the API key and SDK headers applied.
 func (c *Client) do(ctx context.Context, method, path string, query string, body io.Reader) (*http.Response, error) {
+	return c.doWithTimeout(ctx, method, path, query, body, nil)
+}
+
+func (c *Client) doWithTimeout(ctx context.Context, method, path, query string, body io.Reader, timeoutMs *int) (*http.Response, error) {
 	target := c.connection.APIURL + path
 	if query != "" {
 		target += "?" + query
 	}
 
-	ctx, cancel := c.connection.contextWithTimeout(ctx, nil)
+	ctx, cancel := c.connection.contextWithTimeout(ctx, timeoutMs)
 
 	req, err := http.NewRequestWithContext(ctx, method, target, body)
 	if err != nil {
@@ -93,10 +97,13 @@ func (c *Client) do(ctx context.Context, method, path string, query string, body
 
 // createSandboxRequest is the JSON body for POST /sandboxes.
 type createSandboxRequest struct {
+	LongRunning          *bool                    `json:"longRunning,omitempty"`
+	IdleTimeout          *int32                   `json:"idleTimeout,omitempty"`
+	Resources            map[string]int64         `json:"resources,omitempty"`
 	TemplateID           string                   `json:"templateID,omitempty"`
 	Image                string                   `json:"image,omitempty"`
-	Timeout              int32                    `json:"timeout,omitempty"`
-	AutoPause            bool                     `json:"autoPause,omitempty"`
+	Timeout              *int32                   `json:"timeout,omitempty"`
+	AutoPause            bool                     `json:"autoPause"`
 	AutoResume           *SandboxAutoResumeConfig `json:"autoResume,omitempty"`
 	Secure               *bool                    `json:"secure,omitempty"`
 	AllowInternetAccess  *bool                    `json:"allow_internet_access,omitempty"`
@@ -145,15 +152,24 @@ func (c *Client) CreateSandbox(ctx context.Context, opts *SandboxOpts) (*Sandbox
 		}
 	}
 
-	autoPause := opts.AutoPause
-	autoResume := opts.AutoResume
-	if opts.Lifecycle != nil {
-		autoPause = opts.Lifecycle.OnTimeout == OnTimeoutPause
-		if autoPause {
-			autoResume = &SandboxAutoResumeConfig{Enabled: opts.Lifecycle.AutoResume}
-		} else {
-			autoResume = nil
+	lifecycle, err := normalizeLifecycle(opts)
+	if err != nil {
+		return nil, err
+	}
+	var resources map[string]int64
+	if opts.Resources != nil {
+		resources, err = toAPIResourceTargets(*opts.Resources)
+		if err != nil {
+			return nil, err
 		}
+		if c.connection.IsLegacyDomain {
+			return nil, &UnsupportedError{Operation: "Sandbox.Create resources", Reason: "requires a modern domain"}
+		}
+	}
+	autoPause := lifecycle.onTimeout == OnTimeoutPause
+	var autoResume *SandboxAutoResumeConfig
+	if autoPause && !c.connection.IsLegacyDomain {
+		autoResume = &SandboxAutoResumeConfig{Enabled: lifecycle.autoResume}
 	}
 	modernInternetAccess := opts.AllowInternetAccess
 	var legacyInternetAccess *bool
@@ -165,14 +181,15 @@ func (c *Client) CreateSandbox(ctx context.Context, opts *SandboxOpts) (*Sandbox
 	payload := createSandboxRequest{
 		TemplateID:           opts.Template,
 		Image:                opts.Image,
-		Timeout:              opts.Timeout,
+		Timeout:              lifecycle.timeout,
 		AutoPause:            autoPause,
 		AutoResume:           autoResume,
-		Secure:               opts.secureValue(!c.connection.IsLegacyDomain),
+		Secure:               opts.secureValue(true),
 		AllowInternetAccess:  modernInternetAccess,
 		LegacyInternetAccess: legacyInternetAccess,
 		Network:              opts.Network,
-		Metadata:             opts.Metadata,
+		Metadata:             lifecycleMetadata(opts.Metadata, lifecycle, c.connection.IsLegacyDomain),
+		Resources:            resources,
 		EnvVars:              opts.EnvVars,
 		Secrets:              opts.Secrets,
 		Mcp:                  opts.Mcp,
@@ -181,17 +198,30 @@ func (c *Client) CreateSandbox(ctx context.Context, opts *SandboxOpts) (*Sandbox
 	}
 
 	payload.Secrets = validatedSecrets
-	// A long-running sandbox has no creation lifetime. An explicitly supplied
-	// metadata idle_timeout still controls idleness and must remain untouched.
-	if opts.Metadata["long_running"] == "true" {
-		payload.Timeout = 0
+	if !c.connection.IsLegacyDomain {
+		payload.LongRunning = Bool(lifecycle.longRunning)
+		payload.IdleTimeout = lifecycle.idleTimeout
+		if payload.AllowInternetAccess == nil {
+			payload.AllowInternetAccess = Bool(true)
+		}
+	}
+	path := "/sandboxes"
+	requestTimeout := opts.RequestTimeoutMs
+	if resources != nil {
+		path = "/sandboxes/custom"
+		if requestTimeout == nil && c.opts != nil {
+			requestTimeout = c.opts.RequestTimeoutMs
+		}
+		if requestTimeout == nil {
+			requestTimeout = Int(CustomCreateRequestTimeoutMS)
+		}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 
-	res, err := c.do(ctx, http.MethodPost, "/sandboxes", "", bytesReader(bodyBytes))
+	res, err := c.doWithTimeout(ctx, http.MethodPost, path, "", bytesReader(bodyBytes), requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +298,11 @@ func (c *Client) ConnectSandbox(ctx context.Context, sandboxID string, opts *San
 		return nil, err
 	}
 
-	res, err := c.do(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(sandboxID)+"/connect", "", bytesReader(bodyBytes))
+	var requestTimeout *int
+	if opts != nil {
+		requestTimeout = opts.RequestTimeoutMs
+	}
+	res, err := c.doWithTimeout(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(sandboxID)+"/connect", "", bytesReader(bodyBytes), requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -406,13 +440,14 @@ func (c *Client) SetSandboxTimeout(ctx context.Context, id string, timeoutMs int
 	if c.connection.Debug {
 		return nil
 	}
-	return c.postJSON(ctx, "/sandboxes/"+url.PathEscape(id)+"/timeout", map[string]int64{"timeout": timeoutMs / 1000}, nil)
-}
-func (c *Client) ResizeSandbox(ctx context.Context, id string, memoryMiB int64) error {
-	if c.connection.IsLegacyDomain {
-		return &UnsupportedError{Operation: "Sandbox.Resize", Reason: "requires a modern domain"}
+	info, err := c.GetSandboxInfo(ctx, id)
+	if err != nil {
+		return err
 	}
-	return c.postJSON(ctx, "/sandboxes/"+url.PathEscape(id)+"/hotplug-memory", map[string]int64{"requested_size_mib": memoryMiB}, nil)
+	if info.Lifecycle != nil && info.Lifecycle.LongRunning != nil && *info.Lifecycle.LongRunning {
+		return &SandboxError{Message: "setTimeout is not available for a long-running sandbox"}
+	}
+	return c.postJSON(ctx, "/sandboxes/"+url.PathEscape(id)+"/timeout", map[string]int64{"timeout": timeoutToSeconds(timeoutMs)}, nil)
 }
 
 // ResetSandbox resets a sandbox to its latest snapshot, matching JS/Python
@@ -497,6 +532,9 @@ func (c *Client) MountVolume(ctx context.Context, sandboxID string, opts VolumeM
 	}
 	var out SandboxInfo
 	err := c.postJSON(ctx, "/sandboxes/"+url.PathEscape(sandboxID)+"/volume-mounts", opts, &out)
+	if err == nil {
+		c.normalizeSandboxInfo(&out)
+	}
 	return &out, err
 }
 
@@ -523,6 +561,7 @@ func (c *Client) UnmountVolume(ctx context.Context, sandboxID, path string, forc
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		return nil, err
 	}
+	c.normalizeSandboxInfo(&out)
 	return &out, nil
 }
 func (c *Client) GetSandboxQuota(ctx context.Context) (*SandboxQuota, error) {
