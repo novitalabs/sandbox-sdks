@@ -48,6 +48,8 @@ type CreateOptions struct {
 type WriteOptions struct {
 	ChunkSize int
 	Delay     time.Duration
+	// DelayOverride permits an explicit zero delay; nil uses Delay or the default.
+	DelayOverride *time.Duration
 }
 
 type VNCStartOptions struct {
@@ -59,9 +61,11 @@ type VNCStartOptions struct {
 
 type VNCURLOptions struct {
 	AutoConnect bool
-	ViewOnly    bool
-	Resize      string
-	AuthKey     string
+	// AutoConnectOverride controls automatic connection; nil defaults to true.
+	AutoConnectOverride *bool
+	ViewOnly            bool
+	Resize              string
+	AuthKey             string
 }
 
 type WindowInfo struct {
@@ -201,6 +205,12 @@ func (s *Sandbox) Write(ctx context.Context, text string, opts WriteOptions) err
 	if opts.Delay <= 0 {
 		opts.Delay = 75 * time.Millisecond
 	}
+	if opts.DelayOverride != nil {
+		opts.Delay = *opts.DelayOverride
+		if opts.Delay < 0 {
+			return fmt.Errorf("typing delay must not be negative")
+		}
+	}
 	runes := []rune(text)
 	for start := 0; start < len(runes); start += opts.ChunkSize {
 		end := start + opts.ChunkSize
@@ -250,7 +260,10 @@ func (s *Sandbox) Open(ctx context.Context, fileOrURL string) (*core.CommandHand
 
 func (s *Sandbox) CurrentWindowID(ctx context.Context) (string, error) {
 	result, err := s.Commands.Run(ctx, "xdotool getwindowfocus", nil)
-	return strings.TrimSpace(result.Stdout), err
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(result.Stdout), nil
 }
 
 func (s *Sandbox) ApplicationWindows(ctx context.Context, application string) ([]string, error) {
@@ -263,7 +276,10 @@ func (s *Sandbox) ApplicationWindows(ctx context.Context, application string) ([
 
 func (s *Sandbox) WindowTitle(ctx context.Context, windowID string) (string, error) {
 	result, err := s.Commands.Run(ctx, "xdotool getwindowname "+shellQuote(windowID), nil)
-	return strings.TrimSpace(result.Stdout), err
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(result.Stdout), nil
 }
 
 func (s *Sandbox) Windows(ctx context.Context) ([]WindowInfo, error) {
@@ -389,8 +405,10 @@ func (v *VNCServer) URL(opts VNCURLOptions) (string, error) {
 		return "", err
 	}
 	query := target.Query()
-	if opts.AutoConnect {
+	if opts.AutoConnectOverride == nil || *opts.AutoConnectOverride {
 		query.Set("autoconnect", "true")
+	} else {
+		query.Set("autoconnect", "false")
 	}
 	if opts.ViewOnly {
 		query.Set("view_only", "true")
