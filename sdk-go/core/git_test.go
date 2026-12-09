@@ -426,20 +426,18 @@ func TestGitCloneAcceptsPublicTransports(t *testing.T) {
 }
 
 func TestGitCloneDoesNotPersistCredentialsByDefault(t *testing.T) {
-	var commands []string
-	var command string
-	handler := gitStreamServer(t, "", &command)
+	commands := make(chan string, 8)
 	sandbox := newTestSandbox(t, "0.5.7", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handler.ServeHTTP(w, r)
-		commands = append(commands, command)
+		var command string
+		gitStreamServer(t, "", &command).ServeHTTP(w, r)
+		commands <- command
 	}))
 	if err := sandbox.Git.Clone(context.Background(), "https://example.test/org/repo.git", "/work/repo", &GitCloneOpts{Username: "synthetic-user", Password: "synthetic-password"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range commands {
-		if strings.Contains(cmd, "credential.helper store") || strings.Contains(cmd, "credential approve") {
-			t.Errorf("clone persisted credentials: %s", cmd)
-		}
+	command := <-commands
+	if strings.Contains(command, "credential.helper store") || strings.Contains(command, "credential approve") || !strings.Contains(command, " clone ") {
+		t.Errorf("clone must authenticate in its own command without persisting credentials: %s", command)
 	}
 }
 
