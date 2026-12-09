@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -292,10 +294,132 @@ func TestGitDangerouslyAuthenticateWritesCredentials(t *testing.T) {
 	if !strings.Contains(command, "credential.helper store") {
 		t.Errorf("command = %q, want the credential helper to be configured", command)
 	}
-	if !strings.Contains(command, "user:token123@github.com") {
-		t.Errorf("command = %q, want the credentials to be written", command)
+	home := t.TempDir()
+	runGitCredentialCommand(t, home, command, "")
+	out := runGitCredentialCommand(t, home, "git credential fill", "protocol=https\nhost=github.com\n\n")
+	if !strings.Contains(out, "username=user\n") || !strings.Contains(out, "password=token123\n") {
+		t.Fatalf("default credentials did not round trip: %q", out)
 	}
 }
 
 // ensure json stays referenced by helpers in this file.
 var _ = json.Marshal
+
+// runGitCredentialCommand exercises emitted shell commands with an isolated home.
+func runGitCredentialCommand(t *testing.T, home, command, input string) string {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+home, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+home+"/.gitconfig", "GIT_TERMINAL_PROMPT=0")
+	cmd.Stdin = strings.NewReader(input)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("credential command failed: %v: %s", err, out)
+	}
+	return string(out)
+}
+
+func TestGitCloneCredentialsMatchRepositoryHost(t *testing.T) {
+	for _, tc := range []struct{ repo, query string }{
+		{"https://gitlab.com/group/repo.git", "protocol=https\nhost=gitlab.com\n\n"},
+		{"http://git.example.test:8080/group/repo.git", "protocol=http\nhost=git.example.test:8080\n\n"},
+	} {
+		t.Run(tc.repo, func(t *testing.T) {
+			home := t.TempDir()
+			var commands []string
+			sandbox := newTestSandbox(t, "0.5.7", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/Start") {
+					http.NotFound(w, r)
+					return
+				}
+				body := readStreamRequest(t, r)
+				process := body["process"].(map[string]interface{})
+				args := process["args"].([]interface{})
+				commands = append(commands, args[2].(string))
+				writeStreamFrames(t, w,
+					map[string]interface{}{"event": map[string]interface{}{"start": map[string]interface{}{"pid": 1}}},
+					map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"exitCode": 0, "exited": true}}},
+				)
+			}))
+			err := sandbox.Git.Clone(context.Background(), tc.repo, "/repo", &GitCloneOpts{Username: "test-user", Password: "test-password"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(commands) != 2 {
+				t.Fatalf("got %d commands, want authentication and clone", len(commands))
+			}
+			runGitCredentialCommand(t, home, commands[0], "")
+			out := runGitCredentialCommand(t, home, "git credential fill", tc.query)
+			if !strings.Contains(out, "username=test-user\n") || !strings.Contains(out, "password=test-password\n") {
+				t.Fatalf("credentials did not round trip: %q", out)
+			}
+			if !strings.Contains(commands[1], tc.repo) || strings.Contains(commands[1], "test-password") {
+				t.Fatalf("clone should retain the original URL without credentials")
+			}
+		})
+	}
+}
+
+func TestGitCredentialTargetsRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	var command string
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+	for _, tc := range []struct {
+		target                    GitCredentialOpts
+		username, password, query string
+	}{
+		{GitCredentialOpts{}, "test-user", "test-password", "protocol=https\nhost=github.com\n\n"},
+		{GitCredentialOpts{Host: "gitlab.com"}, "user@example.test", "synthetic:p@ss/'$word%", "protocol=https\nhost=gitlab.com\n\n"},
+		{GitCredentialOpts{Host: "git.example.test:8080", Protocol: "http"}, "test-user", "test-password", "protocol=http\nhost=git.example.test:8080\n\n"},
+	} {
+		if err := sandbox.Git.DangerouslyAuthenticate(context.Background(), tc.username, tc.password, nil, tc.target); err != nil {
+			t.Fatal(err)
+		}
+		runGitCredentialCommand(t, home, command, "")
+		out := runGitCredentialCommand(t, home, "git credential fill", tc.query)
+		if !strings.Contains(out, "username="+tc.username+"\n") || !strings.Contains(out, "password="+tc.password+"\n") {
+			t.Fatal("credentials did not round trip")
+		}
+	}
+	// Adding other hosts must not erase the default host's credentials.
+	out := runGitCredentialCommand(t, home, "git credential fill", "protocol=https\nhost=github.com\n\n")
+	if !strings.Contains(out, "password=test-password\n") {
+		t.Fatal("existing credentials were lost")
+	}
+}
+
+func TestGitCredentialRejectsFieldInjection(t *testing.T) {
+	for _, tc := range []struct {
+		target             GitCredentialOpts
+		username, password string
+	}{
+		{GitCredentialOpts{Host: "gitlab.com\nusername=other"}, "test-user", "test-password"},
+		{GitCredentialOpts{Protocol: "https\rhost=other"}, "test-user", "test-password"},
+		{GitCredentialOpts{}, "test-user\npassword=other", "test-password"},
+		{GitCredentialOpts{}, "test-user", "test-password\x00"},
+	} {
+		var command string
+		sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+		err := sandbox.Git.DangerouslyAuthenticate(context.Background(), tc.username, tc.password, nil, tc.target)
+		if _, ok := err.(*InvalidArgumentError); !ok {
+			t.Fatalf("got %T, want InvalidArgumentError", err)
+		}
+		if command != "" {
+			t.Fatal("invalid credentials must not execute commands")
+		}
+	}
+}
+
+func TestGitCloneAcceptsPublicTransports(t *testing.T) {
+	for _, repo := range []string{"https://gitlab.com/group/public.git", "https://git.example.test/public.git", "ssh://git@git.example.test/public.git", "git@git.example.test:group/public.git", "/tmp/public.git"} {
+		t.Run(repo, func(t *testing.T) {
+			var command string
+			sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+			if err := sandbox.Git.Clone(context.Background(), repo, "/repo", nil); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(command, "git clone ") || !strings.Contains(command, repo) {
+				t.Fatalf("unexpected clone command: %q", command)
+			}
+		})
+	}
+}

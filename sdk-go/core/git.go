@@ -24,6 +24,14 @@ type GitRequestOpts struct {
 	RequestTimeoutMs *int
 }
 
+// GitCredentialOpts selects the target for stored Git credentials.
+type GitCredentialOpts struct {
+	// Host is the server name, including an optional port. Defaults to github.com.
+	Host string
+	// Protocol defaults to https.
+	Protocol string
+}
+
 // GitCloneOpts are options for cloning a repository.
 type GitCloneOpts struct {
 	GitRequestOpts
@@ -139,7 +147,7 @@ func (g *Git) run(ctx context.Context, args []string, opts GitRequestOpts, cwd s
 }
 
 // Clone clones a repository into the sandbox.
-func (g *Git) Clone(ctx context.Context, url, path string, opts *GitCloneOpts) error {
+func (g *Git) Clone(ctx context.Context, repoURL, path string, opts *GitCloneOpts) error {
 	if opts == nil {
 		opts = &GitCloneOpts{}
 	}
@@ -148,13 +156,17 @@ func (g *Git) Clone(ctx context.Context, url, path string, opts *GitCloneOpts) e
 	if opts.Branch != "" {
 		args = append(args, "--branch", shellQuote(opts.Branch))
 	}
-	args = append(args, shellQuote(url), shellQuote(path))
+	args = append(args, shellQuote(repoURL), shellQuote(path))
 
 	if opts.Username != "" {
-		// Authenticate through the credential helper rather than the URL so
-		// credentials do not end up in the shell history.
-		if err := g.DangerouslyAuthenticate(ctx, opts.Username, opts.Password, &opts.GitRequestOpts); err != nil {
-			return err
+		// HTTP credentials belong to the clone target, including its port.
+		// Leave other Git transports (such as SSH and local paths) unchanged.
+		target, err := url.Parse(repoURL)
+		if err == nil && target.Host != "" && (target.Scheme == "https" || target.Scheme == "http") {
+			if err := g.DangerouslyAuthenticate(ctx, opts.Username, opts.Password, &opts.GitRequestOpts,
+				GitCredentialOpts{Host: target.Host, Protocol: target.Scheme}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -632,16 +644,37 @@ func (g *Git) ConfigureUser(ctx context.Context, author GitAuthor, path string, 
 //
 // This writes the password in plaintext inside the sandbox, which is why the
 // method name warns against it. Prefer a short-lived token.
-func (g *Git) DangerouslyAuthenticate(ctx context.Context, username, password string, opts *GitRequestOpts) error {
+// The optional target selects a host and protocol; omitting it preserves the
+// default of https://github.com. At most one target may be supplied.
+func (g *Git) DangerouslyAuthenticate(ctx context.Context, username, password string, opts *GitRequestOpts, targets ...GitCredentialOpts) error {
 	if opts == nil {
 		opts = &GitRequestOpts{}
 	}
 
-	command := fmt.Sprintf(
-		"git config --global credential.helper store && "+
-			"printf '%%s\\n' %s > ~/.git-credentials",
-		shellQuote(fmt.Sprintf("https://%s:%s@github.com", username, password)),
-	)
+	if len(targets) > 1 {
+		return &InvalidArgumentError{Argument: "targets", Reason: "at most one credential target is allowed"}
+	}
+	target := GitCredentialOpts{Host: "github.com", Protocol: "https"}
+	if len(targets) == 1 {
+		if targets[0].Host != "" {
+			target.Host = targets[0].Host
+		}
+		if targets[0].Protocol != "" {
+			target.Protocol = targets[0].Protocol
+		}
+	}
+	// Git's credential protocol is line-oriented. Reject field injection before
+	// executing any command, without including credential values in errors.
+	for _, field := range []struct{ name, value string }{
+		{"host", target.Host}, {"protocol", target.Protocol},
+		{"username", username}, {"password", password},
+	} {
+		if strings.ContainsAny(field.value, "\r\n\x00") {
+			return &InvalidArgumentError{Argument: field.name, Reason: "cannot contain line breaks or NUL bytes"}
+		}
+	}
+	input := fmt.Sprintf("protocol=%s\nhost=%s\nusername=%s\npassword=%s\n\n", target.Protocol, target.Host, username, password)
+	command := "git config --global credential.helper store && printf '%s' " + shellQuote(input) + " | git credential approve"
 
 	_, err := newCommands(g.sandbox).Run(ctx, command, &CommandStartOpts{
 		User:             opts.User,

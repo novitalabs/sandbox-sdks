@@ -458,3 +458,22 @@ The required Go toolchain is declared in [go.mod](go.mod).
 ## License
 
 MIT — see [LICENSE](../LICENSE).
+
+## Git authentication
+
+Public repositories can be cloned from any Git host. For private HTTP(S)
+repositories, `Clone` uses the repository URL's protocol and host (including
+its port) when storing `GitCloneOpts.Username` and `Password` in the sandbox's
+Git credential helper. The clone URL does not include those credentials.
+
+To configure the helper directly for a custom host:
+
+```go
+err := sandbox.Git.DangerouslyAuthenticate(ctx, username, token, nil,
+    core.GitCredentialOpts{Host: "gitlab.com", Protocol: "https"})
+```
+
+The final credential target is optional. Existing calls without it continue
+using `github.com` and `https`. The helper stores credentials in plaintext
+inside the sandbox; prefer short-lived tokens. Credentials for other hosts
+are preserved when a new target is configured.
