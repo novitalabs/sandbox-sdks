@@ -178,6 +178,13 @@ func (c *Client) CreateSandbox(ctx context.Context, opts *SandboxOpts) (*Sandbox
 		legacyInternetAccess = opts.AllowInternetAccess
 	}
 
+	if opts.Image != "" {
+		opts, err = c.resolveSandboxImage(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	payload := createSandboxRequest{
 		TemplateID:           opts.Template,
 		Image:                opts.Image,

@@ -896,14 +896,15 @@ func (t *TemplateClient) BuildTemplateInBackground(ctx context.Context, name str
 type BuildInfo struct {
 	// ImageConfigFailure records a nonfatal registry lookup failure for this
 	// local build invocation, even when no OnLog callback was supplied.
-	ImageConfigFailure string     `json:"-"`
-	TemplateID         string     `json:"templateID"`
-	BuildID            string     `json:"buildID"`
-	Name               string     `json:"name,omitempty"`
-	Status             string     `json:"status,omitempty"`
-	Tags               []string   `json:"tags,omitempty"`
-	Alias              string     `json:"alias,omitempty"`
-	CreatedAt          *time.Time `json:"createdAt,omitempty"`
+	ImageConfigDiagnostic *ImageConfigDiagnostic `json:"-"`
+	ImageConfigFailure    string                 `json:"-"`
+	TemplateID            string                 `json:"templateID"`
+	BuildID               string                 `json:"buildID"`
+	Name                  string                 `json:"name,omitempty"`
+	Status                string                 `json:"status,omitempty"`
+	Tags                  []string               `json:"tags,omitempty"`
+	Alias                 string                 `json:"alias,omitempty"`
+	CreatedAt             *time.Time             `json:"createdAt,omitempty"`
 }
 type BuildReason struct {
 	Message    string     `json:"message"`
@@ -1523,8 +1524,9 @@ func (t *TemplateClient) build(ctx context.Context, name string, opts BuildOptio
 		defer cancel()
 	}
 	var imageConfigFailure string
+	var diagnostic ImageConfigDiagnostic
 	var err error
-	opts.Spec, err = prepareImageSpecWithDiagnostic(ctx, opts.Spec, opts, &imageConfigFailure)
+	opts.Spec, err = prepareImageSpecWithDiagnostic(ctx, opts.Spec, opts, &imageConfigFailure, &diagnostic)
 	if err != nil {
 		return nil, err
 	}
@@ -1533,6 +1535,9 @@ func (t *TemplateClient) build(ctx context.Context, name string, opts BuildOptio
 		return nil, err
 	}
 	info.ImageConfigFailure = imageConfigFailure
+	if diagnostic.Error != "" {
+		info.ImageConfigDiagnostic = &diagnostic
+	}
 	prepared, err := t.prepareAndUploadInstructions(ctx, info, opts.Spec, opts)
 	if err != nil {
 		return nil, err

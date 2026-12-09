@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	pathpkg "path"
 	"strconv"
 	"strings"
 )
@@ -18,6 +19,9 @@ type GitAuth struct {
 
 // GitRequestOpts are the common options for Git operations.
 type GitRequestOpts struct {
+	Cwd       string
+	Envs      map[string]string
+	TimeoutMs *int
 	// User runs the Git command as this user.
 	User Username
 	// RequestTimeoutMs overrides the per-request timeout.
@@ -34,6 +38,9 @@ type GitCredentialOpts struct {
 
 // GitCloneOpts are options for cloning a repository.
 type GitCloneOpts struct {
+	Depth int
+	// DangerouslyStoreCredentials opts into persistent plaintext credential storage.
+	DangerouslyStoreCredentials bool
 	GitRequestOpts
 	// Branch to check out after cloning.
 	Branch string
@@ -47,6 +54,7 @@ type GitCloneOpts struct {
 
 // GitCommitOpts are options for creating a commit.
 type GitCommitOpts struct {
+	AllowEmpty bool
 	GitRequestOpts
 	// Author overrides the commit author.
 	Author *GitAuthor
@@ -132,9 +140,14 @@ func newGit(sandbox *Sandbox) *Git {
 // shell metacharacters (paths, URLs, messages, credentials) are quoted.
 func (g *Git) run(ctx context.Context, args []string, opts GitRequestOpts, cwd string) (string, error) {
 	command := "git " + strings.Join(args, " ")
+	if cwd == "" {
+		cwd = opts.Cwd
+	}
 
 	startOpts := &CommandStartOpts{
 		User:             opts.User,
+		Envs:             opts.Envs,
+		TimeoutMs:        opts.TimeoutMs,
 		Cwd:              cwd,
 		RequestTimeoutMs: opts.RequestTimeoutMs,
 	}
@@ -152,29 +165,68 @@ func (g *Git) Clone(ctx context.Context, repoURL, path string, opts *GitCloneOpt
 		opts = &GitCloneOpts{}
 	}
 
-	args := []string{"clone"}
-	if opts.Branch != "" {
-		args = append(args, "--branch", shellQuote(opts.Branch))
+	copied := *opts
+	opts = &copied
+	if target, err := url.Parse(repoURL); err == nil && target.User != nil && (target.Scheme == "https" || target.Scheme == "http") {
+		if opts.Username == "" {
+			opts.Username = target.User.Username()
+			opts.Password, _ = target.User.Password()
+		}
+		target.User = nil
+		repoURL = target.String()
 	}
-	args = append(args, shellQuote(repoURL), shellQuote(path))
-
+	if strings.ContainsAny(opts.Username+opts.Password, "\r\n\x00") {
+		return &InvalidArgumentError{Argument: "credentials", Reason: "must not contain newlines or NUL"}
+	}
+	requestOpts := opts.GitRequestOpts
+	args := []string{}
+	if opts.Password != "" && opts.Username == "" {
+		return &InvalidArgumentError{Argument: "username", Reason: "is required when using a password for git clone"}
+	}
 	if opts.Username != "" {
-		// HTTP credentials belong to the clone target, including its port.
-		// Leave other Git transports (such as SSH and local paths) unchanged.
 		target, err := url.Parse(repoURL)
 		if err == nil && target.Host != "" && (target.Scheme == "https" || target.Scheme == "http") {
-			if err := g.DangerouslyAuthenticate(ctx, opts.Username, opts.Password, &opts.GitRequestOpts,
-				GitCredentialOpts{Host: target.Host, Protocol: target.Scheme}); err != nil {
-				return err
+			target.User = nil
+			repoURL = target.String()
+			if opts.DangerouslyStoreCredentials {
+				if err := g.DangerouslyAuthenticate(ctx, opts.Username, opts.Password, &requestOpts,
+					GitCredentialOpts{Host: target.Host, Protocol: target.Scheme}); err != nil {
+					return err
+				}
+			} else {
+				// A command-local helper reads process environment only. Credentials never
+				// enter the remote URL, credential store, or shell command text.
+				requestOpts.Envs = make(map[string]string, len(opts.Envs)+2)
+				for key, value := range opts.Envs {
+					requestOpts.Envs[key] = value
+				}
+				requestOpts.Envs["SDK_GIT_USERNAME"] = opts.Username
+				requestOpts.Envs["SDK_GIT_PASSWORD"] = opts.Password
+				helper := `!f() { if [ "$1" = get ]; then printf '%s\n' "username=$SDK_GIT_USERNAME" "password=$SDK_GIT_PASSWORD"; fi; }; f`
+				args = append(args, "-c", "credential.helper=", "-c", shellQuote("credential.helper="+helper))
 			}
 		}
 	}
+	args = append(args, "clone")
+	if opts.Depth < 0 {
+		return &InvalidArgumentError{Argument: "depth", Reason: "must not be negative"}
+	}
+	if opts.Depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(opts.Depth))
+	}
+	if opts.Branch != "" {
+		args = append(args, "--branch", shellQuote(opts.Branch))
+	}
+	args = append(args, "--", shellQuote(repoURL), shellQuote(path))
 
-	_, err := g.run(ctx, args, opts.GitRequestOpts, "")
+	_, err := g.run(ctx, args, requestOpts, "")
 	if err != nil {
 		return err
 	}
 	if opts.Commit != "" {
+		if opts.Cwd != "" && !pathpkg.IsAbs(path) {
+			path = pathpkg.Join(opts.Cwd, path)
+		}
 		_, err = g.run(ctx, []string{"checkout", shellQuote(opts.Commit)}, opts.GitRequestOpts, path)
 	}
 	return err
@@ -296,10 +348,13 @@ func (g *Git) Commit(ctx context.Context, message string, opts *GitCommitOpts) e
 
 	args := []string{"commit", "-m", shellQuote(message)}
 	if opts.Author != nil {
-		args = append(args, "--author",
-			shellQuote(fmt.Sprintf("%s <%s>", opts.Author.Name, opts.Author.Email)))
+		args = append([]string{"-c", "user.name=" + shellQuote(opts.Author.Name), "-c", "user.email=" + shellQuote(opts.Author.Email)}, args...)
+		args = append(args, "--author", shellQuote(fmt.Sprintf("%s <%s>", opts.Author.Name, opts.Author.Email)))
 	}
 
+	if opts.AllowEmpty {
+		args = append(args, "--allow-empty")
+	}
 	_, err := g.run(ctx, args, opts.GitRequestOpts, "")
 	return err
 }
@@ -438,7 +493,7 @@ func (g *Git) CreateBranch(ctx context.Context, name string, opts *GitRequestOpt
 	if opts == nil {
 		opts = &GitRequestOpts{}
 	}
-	_, err := g.run(ctx, []string{"branch", shellQuote(name)}, *opts, "")
+	_, err := g.run(ctx, []string{"checkout", "-b", shellQuote(name)}, *opts, "")
 	return err
 }
 
@@ -597,7 +652,7 @@ func (g *Git) SetConfig(ctx context.Context, key, value, path string, opts *GitC
 	if key == "" {
 		return &InvalidArgumentError{Argument: "key", Reason: "cannot be empty"}
 	}
-	if opts.Scope == "local" && path == "" {
+	if opts.Scope == "local" && path == "" && opts.Cwd == "" {
 		return &InvalidArgumentError{Argument: "path", Reason: "is required for local config"}
 	}
 	_, err := g.run(ctx, args, opts.GitRequestOpts, path)
@@ -611,7 +666,7 @@ func (g *Git) GetConfig(ctx context.Context, key, path string, opts *GitConfigOp
 	if key == "" {
 		return "", false, &InvalidArgumentError{Argument: "key", Reason: "cannot be empty"}
 	}
-	if opts.Scope == "local" && path == "" {
+	if opts.Scope == "local" && path == "" && opts.Cwd == "" {
 		return "", false, &InvalidArgumentError{Argument: "path", Reason: "is required for local config"}
 	}
 	args := []string{"config"}

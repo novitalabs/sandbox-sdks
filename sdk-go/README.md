@@ -531,9 +531,10 @@ MIT — see [LICENSE](../LICENSE).
 ## Git authentication
 
 Public repositories can be cloned from any Git host. For private HTTP(S)
-repositories, `Clone` uses the repository URL's protocol and host (including
-its port) when storing `GitCloneOpts.Username` and `Password` in the sandbox's
-Git credential helper. The clone URL does not include those credentials.
+repositories, `Clone` supplies credentials through a command-local helper.
+Credentials are not written to the remote URL, credential store, or global Git
+configuration, including when cloning fails. Set `DangerouslyStoreCredentials`
+explicitly to opt into persistent authentication for the repository host.
 
 To configure the helper directly for a custom host:
 
@@ -546,3 +547,31 @@ The final credential target is optional. Existing calls without it continue
 using `github.com` and `https`. The helper stores credentials in plaintext
 inside the sandbox; prefer short-lived tokens. Credentials for other hosts
 are preserved when a new target is configured.
+
+### Git execution and repository options
+
+`GitRequestOpts.Cwd`, `Envs`, and `TimeoutMs` apply to Git commands. An explicit
+repository path takes precedence over `Cwd`. `CreateBranch` creates and checks
+out the new branch; `Commit` accepts `AllowEmpty` and configures both author and
+committer defaults when `Author` is supplied. `GitCloneOpts.Depth` enables shallow
+clones. Use `InitWithOptions` for bare repositories or an initial branch, and
+`RemoteAddWithOptions` to fetch or overwrite an existing remote URL.
+
+### OCI creation and template serialization
+
+`SandboxOpts.Image` resolves a reusable template or builds one before creating
+the sandbox. `SandboxOpts.Build` configures resources, registry credentials,
+startup/readiness/patch commands, and the existing template build options. Cache
+names are implementation-specific; use an explicit template name for reuse
+across language SDKs.
+
+`TemplateBuilder.JSON()` remains offline. `JSONWithOptions(ctx, opts)` resolves
+image defaults using the same preparation as a build; `JSONWithDiagnostic`
+also returns structured image lookup diagnostics. `BuildInfo.ImageConfigDiagnostic`
+distinguishes unavailable image variants or missing images from authentication
+and transient lookup errors. Devcontainer templates support
+`BetaDevContainerPrebuild` and `BetaSetDevContainerStart`.
+
+Desktop typing accepts `WriteOptions.DelayOverride` for an explicit zero delay.
+VNC URLs auto-connect by default; set `VNCURLOptions.AutoConnectOverride` to a
+pointer to false to disable it.

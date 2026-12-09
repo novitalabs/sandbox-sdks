@@ -193,7 +193,7 @@ func TestGitCommitWithAuthor(t *testing.T) {
 	if !strings.Contains(command, "commit -m 'initial commit'") {
 		t.Errorf("command = %q, want the commit message", command)
 	}
-	if !strings.Contains(command, "--author 'Ada <ada@example.com>'") {
+	if !strings.Contains(command, "-c user.name='Ada' -c user.email='ada@example.com'") || !strings.Contains(command, "--author 'Ada <ada@example.com>'") {
 		t.Errorf("command = %q, want the author override", command)
 	}
 }
@@ -340,7 +340,8 @@ func TestGitCloneCredentialsMatchRepositoryHost(t *testing.T) {
 					map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"exitCode": 0, "exited": true}}},
 				)
 			}))
-			err := sandbox.Git.Clone(context.Background(), tc.repo, "/repo", &GitCloneOpts{Username: "test-user", Password: "test-password"})
+			err := sandbox.Git.Clone(context.Background(), tc.repo, "/repo", &GitCloneOpts{DangerouslyStoreCredentials: true,
+				Username: "test-user", Password: "test-password"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -421,5 +422,134 @@ func TestGitCloneAcceptsPublicTransports(t *testing.T) {
 				t.Fatalf("unexpected clone command: %q", command)
 			}
 		})
+	}
+}
+
+func TestGitCloneDoesNotPersistCredentialsByDefault(t *testing.T) {
+	commands := make(chan string, 8)
+	sandbox := newTestSandbox(t, "0.5.7", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var command string
+		gitStreamServer(t, "", &command).ServeHTTP(w, r)
+		commands <- command
+	}))
+	if err := sandbox.Git.Clone(context.Background(), "https://example.test/org/repo.git", "/work/repo", &GitCloneOpts{Username: "synthetic-user", Password: "synthetic-password"}); err != nil {
+		t.Fatal(err)
+	}
+	command := <-commands
+	if strings.Contains(command, "credential.helper store") || strings.Contains(command, "credential approve") || !strings.Contains(command, " clone ") {
+		t.Errorf("clone must authenticate in its own command without persisting credentials: %s", command)
+	}
+}
+
+func TestGitCreateBranchChecksOut(t *testing.T) {
+	var command string
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+	if err := sandbox.Git.CreateBranch(context.Background(), "feature", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(command, "checkout -b 'feature'") {
+		t.Fatalf("branch must be selected: %s", command)
+	}
+}
+
+func TestGitRequestWorkingDirectoryAndEnvironment(t *testing.T) {
+	var bodies []map[string]interface{}
+	sandbox := newTestSandbox(t, "0.5.7", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readStreamRequest(t, r)
+		bodies = append(bodies, body)
+		writeStreamFrames(t, w, map[string]interface{}{"event": map[string]interface{}{"start": map[string]interface{}{"pid": 1}}}, map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"exitCode": 0, "exited": true}}})
+	}))
+	opts := &GitRequestOpts{Cwd: "/work/repo", Envs: map[string]string{"CUSTOM": "value"}}
+	if err := sandbox.Git.Add(context.Background(), ".", opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.Git.RemoteSetURL(context.Background(), "origin", "https://example.test/repo", "/explicit", opts); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"/work/repo", "/explicit"} {
+		p := bodies[i]["process"].(map[string]interface{})
+		if p["cwd"] != want {
+			t.Errorf("cwd=%v want %s", p["cwd"], want)
+		}
+		if p["envs"].(map[string]interface{})["CUSTOM"] != "value" {
+			t.Errorf("env not forwarded: %v", p)
+		}
+	}
+}
+
+func TestGitCloneCommitUsesResolvedDestination(t *testing.T) {
+	var lastCwd string
+	sandbox := newTestSandbox(t, "0.5.7", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := readStreamRequest(t, r)
+		lastCwd = body["process"].(map[string]interface{})["cwd"].(string)
+		writeStreamFrames(t, w, map[string]interface{}{"event": map[string]interface{}{"start": map[string]interface{}{"pid": 1}}}, map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"exitCode": 0, "exited": true}}})
+	}))
+	err := sandbox.Git.Clone(context.Background(), "https://example.test/repo", "repo", &GitCloneOpts{GitRequestOpts: GitRequestOpts{Cwd: "/work"}, Commit: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lastCwd != "/work/repo" {
+		t.Fatalf("checkout cwd=%s", lastCwd)
+	}
+}
+
+func TestGitCloneEmbeddedCredentialsAreEphemeral(t *testing.T) {
+	var command string
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+	if err := sandbox.Git.Clone(context.Background(), "https://fixture:synthetic-password@example.test/repo.git", "/repo", nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(command, "synthetic-password") || strings.Contains(command, "fixture@") {
+		t.Fatal("embedded credentials remained in clone command")
+	}
+}
+
+func TestGitExtendedInitAndRemote(t *testing.T) {
+	var command string
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+	if err := sandbox.Git.InitWithOptions(context.Background(), "/repo", &GitInitOpts{Bare: true, InitialBranch: "trunk"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(command, "--bare") || !strings.Contains(command, "--initial-branch 'trunk'") {
+		t.Fatalf("init=%s", command)
+	}
+	if err := sandbox.Git.RemoteAddWithOptions(context.Background(), "origin", "https://example.test/repo", &GitRemoteAddOpts{Fetch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(command, "remote add -f") {
+		t.Fatalf("remote=%s", command)
+	}
+}
+
+func TestGitLocalConfigUsesCwd(t *testing.T) {
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "Ada", nil))
+	opts := &GitConfigOpts{GitRequestOpts: GitRequestOpts{Cwd: "/work/repo"}, Scope: "local"}
+	if err := sandbox.Git.SetConfig(context.Background(), "user.name", "Ada", "", opts); err != nil {
+		t.Fatal(err)
+	}
+	if value, ok, err := sandbox.Git.GetConfig(context.Background(), "user.name", "", opts); err != nil || !ok || value != "Ada" {
+		t.Fatalf("value=%s ok=%t err=%v", value, ok, err)
+	}
+}
+
+func TestGitCloneEphemeralHelperWorksWithGit(t *testing.T) {
+	var command string
+	sandbox := newTestSandbox(t, "0.5.7", gitStreamServer(t, "", &command))
+	if err := sandbox.Git.Clone(context.Background(), "https://example.test/repo", "/repo", &GitCloneOpts{Username: "fixture-user", Password: "fixture-password"}); err != nil {
+		t.Fatal(err)
+	}
+	index := strings.LastIndex(command, " clone ")
+	if index < 0 {
+		t.Fatalf("missing clone command")
+	}
+	cmd := exec.Command("/bin/sh", "-c", command[:index]+" credential fill")
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "SDK_GIT_USERNAME=fixture-user", "SDK_GIT_PASSWORD=fixture-password")
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=example.test\n\n")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "username=fixture-user\n") || !strings.Contains(string(out), "password=fixture-password\n") {
+		t.Fatal("ephemeral helper did not supply credentials")
 	}
 }

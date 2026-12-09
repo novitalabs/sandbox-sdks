@@ -279,3 +279,34 @@ func TestChangingImageDoesNotReuseRegistryCredentials(t *testing.T) {
 		t.Fatal("old registry credentials retained in build payload")
 	}
 }
+
+func TestImageConfigDiagnosticClassifiesRegistryFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, image string
+		status      int
+		credentials bool
+		unusable    bool
+	}{
+		{"missing", "example.test/team/image", 404, false, true},
+		{"official missing", "missing-official", 401, false, true},
+		{"official bad credentials", "alpine", 401, true, false},
+		{"private", "example.test/private/image", 401, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := NewTemplateBuilder().FromImage(tc.image)
+			if tc.credentials {
+				builder.RegistryCredentials("fixture-user", "fixture-password")
+			}
+			_, diagnostic, err := builder.JSONWithDiagnostic(context.Background(), BuildOptions{ImageConfigOptions: &ImageConfigOptions{
+				OnConfigFailure: ImageConfigIgnore,
+				Transport:       reportTransport(func(*http.Request) (*http.Response, error) { return reportResponse(tc.status, `{}`), nil }),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diagnostic.Error == "" || (diagnostic.Unusable != "") != tc.unusable {
+				t.Fatalf("diagnostic=%+v", diagnostic)
+			}
+		})
+	}
+}

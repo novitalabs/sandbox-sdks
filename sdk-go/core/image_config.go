@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +15,17 @@ import (
 	"strings"
 	"time"
 )
+
+// ImageConfigDiagnostic distinguishes a failed lookup from an unusable image.
+type ImageConfigDiagnostic struct {
+	Error    string `json:"error,omitempty"`
+	Unusable string `json:"unusable,omitempty"`
+}
+
+// UnusableImageError reports images that cannot run on the target platform.
+type UnusableImageError struct{ Reason string }
+
+func (e *UnusableImageError) Error() string { return e.Reason }
 
 // ImageConfig contains the runtime defaults declared by an OCI image.
 type ImageConfig struct {
@@ -73,9 +85,14 @@ func inheritedEnvAllowed(name string) bool {
 func prepareImageSpec(ctx context.Context, spec map[string]any, opts BuildOptions) (map[string]any, error) {
 	return prepareImageSpecWithDiagnostic(ctx, spec, opts, nil)
 }
-func prepareImageSpecWithDiagnostic(ctx context.Context, spec map[string]any, opts BuildOptions, failure *string) (map[string]any, error) {
+func prepareImageSpecWithDiagnostic(ctx context.Context, spec map[string]any, opts BuildOptions, failure *string, diagnostics ...*ImageConfigDiagnostic) (map[string]any, error) {
 	if failure != nil {
 		*failure = ""
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic != nil {
+			*diagnostic = ImageConfigDiagnostic{}
+		}
 	}
 	configOptions := ImageConfigOptions{}
 	if opts.ImageConfigOptions != nil {
@@ -157,6 +174,24 @@ func prepareImageSpecWithDiagnostic(ctx context.Context, spec map[string]any, op
 			return nil, err
 		}
 		if readErr != nil {
+			for _, diagnostic := range diagnostics {
+				if diagnostic == nil {
+					continue
+				}
+				diagnostic.Error = readErr.Error()
+				var unusable *UnusableImageError
+				if errors.As(readErr, &unusable) {
+					diagnostic.Unusable = unusable.Reason
+				}
+				var responseError *registryHTTPError
+				if errors.As(readErr, &responseError) {
+					ref, refErr := parseImageReference(image)
+					authenticated := registry != nil && (registry.Username != "" || registry.Password != "" || registry.Type != "registry" && registry.Type != "")
+					if responseError.status == http.StatusNotFound || (responseError.status == http.StatusUnauthorized && !authenticated && refErr == nil && ref.base == "https://registry-1.docker.io" && strings.HasPrefix(ref.repository, "library/")) {
+						diagnostic.Unusable = fmt.Sprintf("registry has no such image: %s (HTTP %d)", image, responseError.status)
+					}
+				}
+			}
 			if failure != nil {
 				*failure = fmt.Sprintf("Could not read image configuration for %s: %v", image, readErr)
 			}
@@ -332,7 +367,7 @@ func FetchImageConfigWithOptions(ctx context.Context, image string, registry *Re
 			}
 		}
 		if reference == "" {
-			return nil, fmt.Errorf("image has no linux/amd64 variant")
+			return nil, &UnusableImageError{Reason: "image has no linux/amd64 variant"}
 		}
 	}
 	if manifest.Config.Digest == "" {
@@ -352,7 +387,7 @@ func FetchImageConfigWithOptions(ctx context.Context, image string, registry *Re
 		return nil, err
 	}
 	if (blob.OS != "" && blob.OS != "linux") || (blob.Architecture != "" && blob.Architecture != "amd64") {
-		return nil, fmt.Errorf("image config is not linux/amd64")
+		return nil, &UnusableImageError{Reason: "image config is not linux/amd64"}
 	}
 	config := &ImageConfig{Env: map[string]string{}, Workdir: blob.Config.WorkingDir, Entrypoint: blob.Config.Entrypoint, Cmd: blob.Config.Cmd}
 	for _, entry := range blob.Config.Env {

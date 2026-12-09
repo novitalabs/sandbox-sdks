@@ -37,6 +37,8 @@ type SandboxOpts struct {
 	Template string
 	// Image is an OCI image reference (alternative to Template).
 	Image string
+	// Build configures client-side OCI image template creation.
+	Build *SandboxImageBuildOptions
 
 	// Timeout is the lifetime in seconds. Zero creates a long-running sandbox.
 	// Connect uses a five-minute default instead.
