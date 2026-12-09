@@ -209,10 +209,11 @@ Sandbox pagination uses `/v2/sandboxes` on both domain types and follows the
 returned continuation token. Legacy create, connect, info, list and clone results
 use complete sandbox IDs, including the client suffix exactly once.
 
-`long_running` and `idle_timeout` metadata are passed through to the service,
-matching Python. The SDK does not override an explicit lifetime based on these
-metadata fields or enforce a 100-year lifetime; the cluster controls their
-precedence and idle policy. Ordinary create/connect defaults remain 300 seconds.
+Creation without a timeout now defaults to a long-running sandbox. Legacy
+`long_running`, `idle_timeout` and `auto_resume` metadata are normalized into the
+lifecycle policy. Modern requests send lifecycle fields at the top level and
+remove those keys from metadata; legacy requests retain normalized metadata.
+The caller's metadata map is not modified. Connect still defaults to 300 seconds.
 
 Template file paths are resolved against `BuildOptions.ContextPath`, defaulting
 to the working directory at build time. Set an absolute context path if the
@@ -269,14 +270,9 @@ to cancel and `Wait` to observe completion. `Stop` is safe inside an event callb
 
 ## Explicit boolean options
 
-Creation and connection default to a 300-second lifetime. Modern creation defaults
-to secure communication, while legacy creation preserves its legacy default.
-Connection leaves secure mode unchanged when no secure option is supplied.
-
-Creation with `Metadata: map[string]string{"long_running": "true"}` omits the
-sandbox lifetime timeout on both modern and legacy domains. An explicit
-`idle_timeout` in the metadata is preserved; the SDK adds no idle timeout for
-long-running sandboxes. Request timeouts still apply.
+Creation defaults to secure communication on both modern and legacy domains.
+Connect and reset omit `secure` unless explicitly supplied, preserving the backend
+policy. An unspecified network ingress policy is also omitted.
 
 The original bool fields remain source compatible, but a Go zero bool cannot
 express the difference between omitted and explicitly false. Migrate an explicit
@@ -292,10 +288,83 @@ opts := &core.SandboxOpts{
 ```
 
 `Secure: true` still enables secure mode. `Secure: false` uses the operation's
-default unless `SecureOption` is supplied. A network config defaults public
-traffic to true, including when only egress rules are set; use
-`AllowPublicTrafficOption` to disable it. Legacy domains accept public-traffic
-configuration but do not support egress lists or request-host masking.
+default unless `SecureOption` is supplied. A network config omits public traffic
+unless `AllowPublicTraffic: true` or `AllowPublicTrafficOption` is provided.
+Legacy domains accept public-traffic configuration but do not support egress lists
+or request-host masking.
+
+## Lifecycle and resource totals
+
+Omitting `Timeout` creates a long-running sandbox. To request a finite lifetime,
+set `Timeout` in seconds or use `Lifecycle.Timeout`. Explicit conflicting values
+are rejected. `Lifecycle.LongRunning: core.Bool(true)` overrides the older
+`Timeout` option, but cannot be combined with `Lifecycle.Timeout`.
+
+```go
+sandbox, err := client.Sandbox.Create(ctx, &core.SandboxOpts{
+    Template: "base",
+    Lifecycle: &core.SandboxLifecycleConfig{
+        LongRunning: core.Bool(true),
+        IdleTimeout: core.Int32(60),
+    },
+    Resources: &core.SandboxResourceTargets{
+        CPU:       core.Int(4),
+        MemoryGiB: core.Float64(8),
+        DiskGiB:   core.Float64(20),
+    },
+})
+```
+
+A positive idle timeout defaults to pause with automatic resume, for both finite
+and long-running sandboxes. Set `OnTimeout: core.OnTimeoutKill` to terminate
+instead, or `AutoResumeOption: core.Bool(false)` to pause without auto-resume.
+Zero idle timeout is allowed and does not enable these defaults. Auto-resume
+requires the pause action. `AutoPauseOption` preserves an explicit false for the
+older auto-pause option. Returned `SandboxInfo.Lifecycle` and `LastActiveAt`
+report the backend policy and last activity when available.
+
+`SetTimeout` takes milliseconds, rounds positive values up to seconds, and rejects
+long-running sandboxes. Connect retains its five-minute default lifetime.
+
+Resource values are absolute totals. CPU is a positive integer; memory and disk
+are GiB values that must convert exactly to MiB. The server enforces supported
+CPU sizes, increments and quotas. Resource creation uses `/sandboxes/custom`
+with a six-minute default request timeout; an explicit `RequestTimeoutMs` wins.
+Resource creation and resizing require a modern domain.
+
+```go
+result, err := sandbox.Resize(ctx, core.SandboxResourceTargets{
+    MemoryGiB: core.Float64(16),
+})
+if err != nil {
+    return err
+}
+if result.Memory != nil {
+    fmt.Println(result.Memory.Status, result.Memory.Current, result.Memory.Unit)
+}
+```
+
+`client.Sandbox.Resize(ctx, id, targets)` offers the same operation by ID. Inspect
+each returned CPU, memory or disk item: `applied` and `skipped` reached the target,
+`failed` includes its code/reason/message, and `unknown` means the node did not
+confirm the outcome. HTTP 207 returns these results without a top-level error.
+Memory/disk results use GiB; CPU results use cores.
+
+**Alpha migration:** `Resize(ctx, id, memoryMiB) error` is replaced by
+`Resize(ctx, id, SandboxResourceTargets) (*SandboxResizeResult, error)`. Replace
+old MiB arguments with `MemoryGiB` totals and handle both the returned result and
+error. The obsolete `/hotplug-memory` endpoint is no longer used.
+
+Instance `sandbox.Connect(ctx, opts)` and `sandbox.Reset(ctx, opts)` adopt nonempty
+envd access tokens reported by the backend, including for existing file, command
+and PTY clients and signed file URLs. Missing or empty envd tokens preserve the
+current credential. Traffic tokens remain separate: an explicitly empty traffic
+token clears the old one; omitted or null traffic tokens preserve it.
+
+Template builds accept `BuildOptions.DiskSizeMB: core.Int(2048)` in MiB (minimum
+1024; the server enforces multiples of 1024). Nil leaves the server default.
+`Template.Get` backfills missing CPU, memory, disk and envd-version fields from
+the latest build while preserving explicit top-level values.
 
 ## Image defaults and build logs
 

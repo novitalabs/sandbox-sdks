@@ -59,9 +59,17 @@ func TestExistingCreateSecureAndLongRunningPassthrough(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Fatal(err)
 				}
-				if body["secure"] != false || (long == "true" && body["timeout"] != nil || long != "true" && body["timeout"] != float64(60)) || !reflect.DeepEqual(body["metadata"], map[string]any{"long_running": long, "idle_timeout": "30"}) {
+				if body["secure"] != false || (long == "true" && body["timeout"] != nil || long != "true" && body["timeout"] != float64(60)) {
 					t.Errorf("create payload = %v", body)
 				}
+				if legacy {
+					if !reflect.DeepEqual(body["metadata"], map[string]any{"long_running": long, "idle_timeout": "30", "auto_resume": "true"}) {
+						t.Errorf("legacy metadata = %v", body)
+					}
+				} else if body["longRunning"] != (long == "true") || body["idleTimeout"] != float64(30) || body["metadata"] != nil {
+					t.Errorf("modern lifecycle = %v", body)
+				}
+
 				return reportResponse(200, `{"sandboxID":"demo","envdVersion":"0.5.7"}`), nil
 			})
 			_, err := c.CreateSandbox(context.Background(), &SandboxOpts{Template: "base", Timeout: 60, SecureOption: Bool(false), Metadata: map[string]string{"long_running": long, "idle_timeout": "30"}})

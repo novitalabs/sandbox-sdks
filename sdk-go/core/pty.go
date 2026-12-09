@@ -208,7 +208,7 @@ func (h *PtyHandle) connect(ctx context.Context, user string, request map[string
 // headersFor builds the auth headers for a PTY request.
 func (h *PtyHandle) headersFor(user string) map[string]string {
 	headers := map[string]string{}
-	for k, v := range h.sandbox.baseHeaders {
+	for k, v := range h.sandbox.Headers() {
 		headers[k] = v
 	}
 	for k, v := range authenticationHeader(h.sandbox.envdVersion, user) {

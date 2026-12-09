@@ -8,8 +8,12 @@ import (
 
 // TemplateBuildInfo is one entry of a template's builds array.
 type TemplateBuildInfo struct {
-	BuildID string `json:"buildID,omitempty"`
-	Status  string `json:"status,omitempty"`
+	CPUCount    int    `json:"cpuCount,omitempty"`
+	MemoryMB    int    `json:"memoryMB,omitempty"`
+	DiskSizeMB  int    `json:"diskSizeMB,omitempty"`
+	EnvdVersion string `json:"envdVersion,omitempty"`
+	BuildID     string `json:"buildID,omitempty"`
+	Status      string `json:"status,omitempty"`
 }
 
 type TemplateInfo struct {
@@ -42,8 +46,11 @@ type TemplateInfo struct {
 type SandboxState string
 
 const (
-	SandboxStateRunning SandboxState = "running"
-	SandboxStatePaused  SandboxState = "paused"
+	SandboxStateRunning      SandboxState = "running"
+	SandboxStatePaused       SandboxState = "paused"
+	SandboxStateCloning      SandboxState = "cloning"
+	SandboxStateCommiting    SandboxState = "commiting"
+	SandboxStateSnapshotting SandboxState = "snapshotting"
 )
 
 // SandboxOnTimeout represents the action taken when a sandbox times out
@@ -65,33 +72,35 @@ const (
 
 // SandboxInfo contains complete information about a sandbox
 type SandboxInfo struct {
-	SandboxID           string                `json:"sandboxID"`
-	TemplateID          string                `json:"templateID"`
-	Alias               string                `json:"alias,omitempty"`
-	ClientID            string                `json:"clientID"` // deprecated
-	State               SandboxState          `json:"state"`
-	StartedAt           time.Time             `json:"startedAt"`
-	EndAt               time.Time             `json:"endAt"`
-	EnvdVersion         string                `json:"envdVersion"`
-	EnvdAccessToken     string                `json:"envdAccessToken,omitempty"`
-	TrafficAccessToken  string                `json:"trafficAccessToken,omitempty"`
-	Domain              *string               `json:"domain"`
-	AllowInternetAccess *bool                 `json:"allowInternetAccess"`
-	CPUCount            int32                 `json:"cpuCount"`
-	MemoryMB            int32                 `json:"memoryMB"`
-	DiskSizeMB          int32                 `json:"diskSizeMB"`
-	Metadata            map[string]string     `json:"metadata,omitempty"`
-	Network             *SandboxNetworkConfig `json:"network,omitempty"`
-	Lifecycle           *SandboxLifecycle     `json:"lifecycle,omitempty"`
-	VolumeMounts        []SandboxVolumeMount  `json:"volumeMounts,omitempty"`
+	trafficAccessTokenPresent bool
+	LastActiveAt              *time.Time            `json:"lastActiveAt,omitempty"`
+	SandboxID                 string                `json:"sandboxID"`
+	TemplateID                string                `json:"templateID"`
+	Alias                     string                `json:"alias,omitempty"`
+	ClientID                  string                `json:"clientID"` // deprecated
+	State                     SandboxState          `json:"state"`
+	StartedAt                 time.Time             `json:"startedAt"`
+	EndAt                     time.Time             `json:"endAt"`
+	EnvdVersion               string                `json:"envdVersion"`
+	EnvdAccessToken           string                `json:"envdAccessToken,omitempty"`
+	TrafficAccessToken        string                `json:"trafficAccessToken,omitempty"`
+	Domain                    *string               `json:"domain"`
+	AllowInternetAccess       *bool                 `json:"allowInternetAccess"`
+	CPUCount                  int32                 `json:"cpuCount"`
+	MemoryMB                  int32                 `json:"memoryMB"`
+	DiskSizeMB                int32                 `json:"diskSizeMB"`
+	Metadata                  map[string]string     `json:"metadata,omitempty"`
+	Network                   *SandboxNetworkConfig `json:"network,omitempty"`
+	Lifecycle                 *SandboxLifecycle     `json:"lifecycle,omitempty"`
+	VolumeMounts              []SandboxVolumeMount  `json:"volumeMounts,omitempty"`
 }
 
 // SandboxNetworkConfig contains network configuration for a sandbox
 type SandboxNetworkConfig struct {
 	// AllowPublicTraffic is retained for source compatibility. Use
-	// AllowPublicTrafficOption for explicit false; zero defaults to public.
+	// AllowPublicTrafficOption for explicit false; zero leaves the policy unspecified.
 	AllowPublicTraffic bool `json:"allowPublicTraffic"`
-	// AllowPublicTrafficOption preserves explicit false. Nil defaults to true.
+	// AllowPublicTrafficOption preserves explicit false. Nil leaves the policy unspecified.
 	AllowPublicTrafficOption *bool    `json:"-"`
 	AllowOut                 []string `json:"allowOut,omitempty"`
 	DenyOut                  []string `json:"denyOut,omitempty"`
@@ -100,8 +109,12 @@ type SandboxNetworkConfig struct {
 
 // SandboxLifecycle contains lifecycle policy for a sandbox
 type SandboxLifecycle struct {
-	AutoResume bool             `json:"autoResume"`
-	OnTimeout  SandboxOnTimeout `json:"onTimeout"`
+	Timeout          *int32           `json:"timeout,omitempty"`
+	LongRunning      *bool            `json:"longRunning,omitempty"`
+	IdleTimeout      *int32           `json:"idleTimeout,omitempty"`
+	AutoResumeOption *bool            `json:"-"`
+	AutoResume       bool             `json:"autoResume"`
+	OnTimeout        SandboxOnTimeout `json:"onTimeout,omitempty"`
 }
 
 // SandboxVolumeMount represents a volume mount in a sandbox
@@ -390,11 +403,13 @@ type TemplateTagInfo struct {
 	Tags    []string `json:"tags"`
 }
 
-// MarshalJSON treats an unspecified ingress policy as public, like Python/JS.
+// MarshalJSON omits an unspecified ingress policy, leaving the backend default.
 func (n SandboxNetworkConfig) MarshalJSON() ([]byte, error) {
-	body := map[string]any{"allowPublicTraffic": true}
+	body := map[string]any{}
 	if n.AllowPublicTrafficOption != nil {
 		body["allowPublicTraffic"] = *n.AllowPublicTrafficOption
+	} else if n.AllowPublicTraffic {
+		body["allowPublicTraffic"] = true
 	}
 	if n.AllowOut != nil {
 		body["allowOut"] = n.AllowOut
@@ -418,6 +433,24 @@ func (n *SandboxNetworkConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	n.AllowPublicTrafficOption = value.Public
-	n.AllowPublicTraffic = value.Public == nil || *value.Public
+	n.AllowPublicTraffic = value.Public != nil && *value.Public
+	return nil
+}
+
+// UnmarshalJSON preserves token field presence for reconnect updates.
+func (s *SandboxInfo) UnmarshalJSON(data []byte) error {
+	type plain SandboxInfo
+	var value struct {
+		plain
+		TrafficAccessToken *string `json:"trafficAccessToken"`
+	}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*s = SandboxInfo(value.plain)
+	s.trafficAccessTokenPresent = value.TrafficAccessToken != nil
+	if value.TrafficAccessToken != nil {
+		s.TrafficAccessToken = *value.TrafficAccessToken
+	}
 	return nil
 }

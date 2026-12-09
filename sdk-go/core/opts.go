@@ -38,10 +38,15 @@ type SandboxOpts struct {
 	// Image is an OCI image reference (alternative to Template).
 	Image string
 
-	// Timeout is the sandbox lifetime in seconds (default 300).
+	// Timeout is the lifetime in seconds. Zero creates a long-running sandbox.
+	// Connect uses a five-minute default instead.
 	Timeout int32
 	// AutoPause pauses the sandbox when the timeout is reached.
 	AutoPause bool
+	// AutoPauseOption preserves an explicit false.
+	AutoPauseOption *bool
+	// Resources contains optional absolute CPU, memory and disk totals.
+	Resources *SandboxResourceTargets
 	// AutoResume configures automatic resume for paused sandboxes.
 	AutoResume *SandboxAutoResumeConfig
 
@@ -92,6 +97,11 @@ type SandboxAutoResumeConfig struct {
 // It mirrors SandboxLifecycle but is a separate type because the create
 // request accepts a plain object rather than the API's returned shape.
 type SandboxLifecycleConfig struct {
+	Timeout     *int32 `json:"timeout,omitempty"`
+	LongRunning *bool  `json:"longRunning,omitempty"`
+	IdleTimeout *int32 `json:"idleTimeout,omitempty"`
+	// AutoResumeOption overrides AutoResume, including explicit false.
+	AutoResumeOption *bool `json:"-"`
 	// AutoResume allows the sandbox to resume automatically.
 	AutoResume bool `json:"autoResume"`
 	// OnTimeout is the action taken when the sandbox times out.

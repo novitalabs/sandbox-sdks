@@ -37,6 +37,7 @@ type Sandbox struct {
 	// envd connection details
 	envdVersion        string
 	envdAccessToken    string
+	envdTokenMu        sync.RWMutex
 	trafficAccessToken string
 	trafficTokenMu     sync.RWMutex
 	resetMu            sync.Mutex
@@ -65,9 +66,6 @@ func CreateSandbox(ctx context.Context, opts *SandboxOpts) (*Sandbox, error) {
 
 	if opts.Template == "" && opts.Image == "" {
 		opts.Template = "base"
-	}
-	if opts.Timeout == 0 {
-		opts.Timeout = int32(DefaultSandboxTimeoutMS / 1000)
 	}
 
 	connection, err := NewConnectionConfig(opts)
@@ -170,6 +168,8 @@ func newSandboxFromInfo(client *Client, info *SandboxInfo, opts *SandboxOpts) (*
 	envdURL := connection.GetSandboxURL(sandbox.sandboxID, sandboxDomain, sandbox.envdPort)
 	sandbox.rpc = newRPCClient(envdURL, baseHeaders)
 	sandbox.rest = newRESTClient(envdURL, baseHeaders)
+	sandbox.rpc.accessToken = sandbox.AccessToken
+	sandbox.rest.accessToken = sandbox.AccessToken
 
 	// Sub-clients.
 	sandbox.Files = newFilesystem(sandbox)
@@ -242,6 +242,8 @@ func (s *Sandbox) Connection() *ConnectionConfig {
 // AccessToken returns the envd access token issued for this sandbox, which is
 // also what other in-sandbox services such as the Jupyter server accept.
 func (s *Sandbox) AccessToken() string {
+	s.envdTokenMu.RLock()
+	defer s.envdTokenMu.RUnlock()
 	return s.envdAccessToken
 }
 
@@ -263,6 +265,7 @@ func sandboxIDForDomain(id, clientID string, legacy bool) string {
 }
 
 func (c *Client) normalizeSandboxInfo(info *SandboxInfo) {
+	info.Lifecycle = parseLifecycle(info.Lifecycle, info.Metadata)
 	info.SandboxID = sandboxIDForDomain(info.SandboxID, info.ClientID, c.connection.IsLegacyDomain)
 }
 
@@ -288,6 +291,9 @@ func (s *Sandbox) Headers() map[string]string {
 	headers := make(map[string]string, len(s.baseHeaders))
 	for k, v := range s.baseHeaders {
 		headers[k] = v
+	}
+	if token := s.AccessToken(); token != "" {
+		headers["X-Access-Token"] = token
 	}
 	return headers
 }
@@ -370,7 +376,8 @@ func (s *Sandbox) sandboxFileURL(path string, opts *SandboxURLOpts, operation st
 	if o == nil {
 		o = &SandboxURLOpts{}
 	}
-	useSignature := s.envdAccessToken != ""
+	token := s.AccessToken()
+	useSignature := token != ""
 	if !useSignature && o.UseSignatureExpiration != nil {
 		return "", &InvalidArgumentError{
 			Argument: "useSignatureExpiration",
@@ -397,7 +404,7 @@ func (s *Sandbox) sandboxFileURL(path string, opts *SandboxURLOpts, operation st
 	if !useSignature {
 		return s.rest.baseURL + "/files" + joinQuery(parts), nil
 	}
-	signature, expiration, err := fileAccessSignature(path, operation, username, o.UseSignatureExpiration, s.envdAccessToken)
+	signature, expiration, err := fileAccessSignature(path, operation, username, o.UseSignatureExpiration, token)
 	if err != nil {
 		return "", err
 	}
@@ -433,4 +440,31 @@ func fileAccessSignature(path, operation, user string, expirationInSeconds *int,
 	sum := sha256.Sum256([]byte(raw))
 	encoded := strings.TrimRight(base64.StdEncoding.EncodeToString(sum[:]), "=")
 	return "v1_" + encoded, expiration, nil
+}
+
+// adoptEnvdAccessToken keeps existing credentials when a response omits them.
+func (s *Sandbox) adoptEnvdAccessToken(token string) {
+	if token == "" {
+		return
+	}
+	s.envdTokenMu.Lock()
+	s.envdAccessToken = token
+	s.envdTokenMu.Unlock()
+}
+
+// Connect resumes or refreshes this handle and adopts reported access tokens.
+func (s *Sandbox) Connect(ctx context.Context, opts *SandboxOpts) (*Sandbox, error) {
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
+	info, err := s.client.ConnectSandbox(ctx, s.sandboxID, opts)
+	if err != nil {
+		return nil, err
+	}
+	s.adoptEnvdAccessToken(info.EnvdAccessToken)
+	if info.trafficAccessTokenPresent || info.TrafficAccessToken != "" {
+		s.trafficTokenMu.Lock()
+		s.trafficAccessToken = info.TrafficAccessToken
+		s.trafficTokenMu.Unlock()
+	}
+	return s, nil
 }

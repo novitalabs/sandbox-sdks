@@ -48,10 +48,25 @@ func TestAlphaLongRunningCreateTimeout(t *testing.T) {
 					if !reflect.DeepEqual(metadata, before) || opts.Timeout != 900 {
 						t.Fatal("caller options changed")
 					}
-					encoded, _ := json.Marshal(metadata)
-					actual, _ := json.Marshal(got["metadata"])
-					if string(encoded) != string(actual) {
-						t.Errorf("metadata changed: %s", actual)
+					if legacy {
+						want := map[string]any{"long_running": "false"}
+						if value == "true" {
+							want["long_running"] = "true"
+						}
+						if idle {
+							want["idle_timeout"] = "120"
+							want["auto_resume"] = "true"
+						}
+						if !reflect.DeepEqual(got["metadata"], want) {
+							t.Errorf("metadata = %v, want %v", got["metadata"], want)
+						}
+					} else {
+						if got["metadata"] != nil || got["longRunning"] != (value == "true") {
+							t.Errorf("modern lifecycle = %v", got)
+						}
+						if idle && got["idleTimeout"] != float64(120) {
+							t.Errorf("idle timeout = %v", got)
+						}
 					}
 				})
 			}
